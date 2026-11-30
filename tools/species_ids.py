@@ -32,6 +32,10 @@ The rules behind `pick` (analysis/species_ids.md has the evidence):
 4. For ids >= 61 theHunter.exe has no dog track lists and no trophy pose packs (both built from a 61-name table),
    and an animal file with can_fight = 1 makes CAnimalFightManager::AddAnimal write past its 61-entry table
    (memory corruption): set can_fight (#77CCF366) to 0 in such an animal file.
+5. Every id >= 61 CRASHES the unpatched game ("Runtime Error", exit code 3) as soon as such an animal senses a
+   hunter: the per-species clothing sense tables hold exactly 61 entries. theHunter.exe must be patched
+   (patch_species_tables.py: 100 entries). scan reports the exe state ('exe_species_tables'); pick adds a problem
+   when the id needs the patch and the exe does not have it.
 """
 import glob
 import json
@@ -201,6 +205,30 @@ class GameFiles:
         return None, None
 
 
+# ---------------------------------------------------------------------------------------------- exe patch
+def _species_table_code(count):
+    """(file offset, bytes) of the 6 instructions that size the clothing sense tables (theHunter.exe of Reloaded,
+    the build theHunter_F.pdb matches; .text raw 0x400, rva 0x1000)."""
+    out = []
+    for cmp_va, mov_va, lea_va, modrm in ((0x541894, 0x54189F, 0x5418B3, 0x8F), (0x5A072C, 0x5A0737, 0x5A0748, 0x8B)):
+        out.append((cmp_va, bytes([0x83, 0xF8, count])))
+        out.append((mov_va, b'\xB9' + struct.pack('<I', count)))
+        out.append((lea_va, bytes([0x8D, modrm]) + struct.pack('<I', count * 12)))
+    return [(va - 0x400000 - 0x1000 + 0x400, code) for va, code in out]
+
+
+def exe_species_tables(root):
+    """'original' (61 species), 'patched' (100), 'unknown exe' or 'missing'."""
+    exe = os.path.join(root, 'game', 'theHunter.exe')
+    if not os.path.exists(exe):
+        return 'missing'
+    data = open(exe, 'rb').read()
+    for count, name in ((61, 'original'), (100, 'patched')):
+        if all(data[o:o + len(c)] == c for o, c in _species_table_code(count)):
+            return name
+    return 'unknown exe'
+
+
 # ---------------------------------------------------------------------------------------------- scan
 def _load_json(path):
     try:
@@ -261,6 +289,7 @@ def scan(root):
         for s in blob.get('species', []):
             if isinstance(s, dict) and isinstance(s.get('variant_id'), int):
                 out['server'].setdefault(s['variant_id'], {})['connect_blob'] = True
+    out['exe_species_tables'] = exe_species_tables(root)
     check(out)
     ids = [r['id'] for r in out['game'] if isinstance(r['id'], int)]
     out['next_id'] = max(ids) + 1 if ids else 0
@@ -293,6 +322,9 @@ def check(s):
             iss.append(f'game: id {i} {r["name"]}: its animal file says species id {r.get("file_id")}')
         if i is not None and i >= EXE_SPECIES and r.get('can_fight') == 1:
             iss.append(f'game: id {i} {r["name"]}: can_fight = 1 above id 60 overflows CAnimalFightManager')
+        if i is not None and i >= EXE_SPECIES and s['exe_species_tables'] != 'patched':
+            iss.append(f'game: id {i} {r["name"]}: theHunter.exe is {s["exe_species_tables"]}: the game crashes when '
+                       'this animal senses a hunter (run patch_species_tables.py)')
         if i == INVALID_ID:
             w.append(f'game: id 61 {r["name"]} = INVALID in theHunter.exe: its scents and electronic callers are '
                      'ignored')
@@ -340,6 +372,9 @@ def pick(root, name, skip_61=False, state=None):
         claim = s['registry'].get(str(nid))
         if claim and claim.get('name') != name:
             res['problems'].append(f'id {nid} is claimed by {claim.get("mod")!r} for {claim.get("name")!r}')
+    if res['id'] is not None and res['id'] >= EXE_SPECIES and s['exe_species_tables'] != 'patched':
+        res['problems'].append(f'id {res["id"]} needs theHunter.exe patched (patch_species_tables.py); it is '
+                               f'{s["exe_species_tables"]}: the game would crash when the animal senses a hunter')
     if res['id'] is not None and res['id'] >= EXE_SPECIES:
         res['notes'].append('above id 60: no dog tracking, no trophy pose pack, the animal file needs can_fight = 0')
     if res['id'] == INVALID_ID:
@@ -400,6 +435,7 @@ def _arg(flag, default=None):
 def print_scan(s):
     print(f'install: {s["root"]}')
     print(f'game species list: {s.get("animal_types_source", "?")}, {len(s["game"])} rows')
+    print(f'theHunter.exe species tables: {s["exe_species_tables"]}')
     print(f'{"id":>4} {"game name":24} {"server":24} {"fight":5} {"registry":28} file')
     srv_ids = set(s['server']) - NON_TYPICAL
     for i in sorted({r['id'] for r in s['game']} | srv_ids | {int(k) for k in s['registry']}):
